@@ -80,4 +80,30 @@ describe('FileStorage', () => {
             /File nonExistentFile.txt not found/
         );
     });
+
+    it('should store files using the configured chunk size', async ({ expect }) => {
+        const fileName = 'chunked-file.txt';
+        const fileContent = 'ABCDEFGHIJ';
+        const fileReadable = await stringToReadableStream(fileContent);
+
+        await fileStorage.uploadFile(fileReadable, fileName, 4);
+
+        expect(await backend.getBuffer(`file:${fileName}:chunk:0`)).toEqual(Buffer.from('ABCD'));
+        expect(await backend.getBuffer(`file:${fileName}:chunk:1`)).toEqual(Buffer.from('EFGH'));
+        expect(await backend.getBuffer(`file:${fileName}:chunk:2`)).toEqual(Buffer.from('IJ'));
+    });
+
+    it('should reject downloading a corrupted file', async ({ expect }) => {
+        const fileName = 'corrupted-file.txt';
+        const fileContent = 'This is the original file content';
+        const fileReadable = await stringToReadableStream(fileContent);
+
+        await fileStorage.uploadFile(fileReadable, fileName, 10);
+
+        await backend.set(`file:${fileName}:chunk:0`, Buffer.from('corrupted'));
+
+        await expect(fileStorage.downloadFile(fileName)).rejects.toThrow(
+            `Checksum mismatch for file ${fileName}`
+        );
+    });
 });
