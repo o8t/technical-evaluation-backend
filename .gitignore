@@ -2,3 +2,5 @@
 dist/
 # dependencies, not to be checked in
 node_modules/
+package-lock.json
+yarn.lock
