@@ -47,10 +47,13 @@ export class TestStorageBackend implements StorageBackend {
     }
 
     async rPush(key: string, value: StoredValue): Promise<void> {
-        setTimeout(() => {
-            const existingList = this.listStore[key] || [];
-            this.listStore[key] = [...existingList, value];
-        }, 0);
+        return new Promise((resolve) => {
+            setTimeout(() => {
+                const existingList = this.listStore[key] || [];
+                this.listStore[key] = [...existingList, value];
+                resolve();
+            }, 0);
+        });
     }
 
     async keys(pattern: string): Promise<string[]> {
