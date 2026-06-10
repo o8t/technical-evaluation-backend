@@ -80,4 +80,26 @@ describe('FileStorage', () => {
             /File nonExistentFile.txt not found/
         );
     });
+
+    it('should upload with parallel=2 and download correctly', async ({ expect }) => {
+        const fileName = 'parallelUpload.txt';
+        const fileContent = 'Parallel upload test content that spans multiple chunks for testing purposes.';
+        const fileReadable = await stringToReadableStream(fileContent);
+
+        await fileStorage.uploadFile(fileReadable, fileName, 16, 2);
+
+        const downloadedBuffer = await fileStorage.downloadFile(fileName);
+        expect(downloadedBuffer.toString('utf8')).toBe(fileContent);
+    });
+    
+    it('should upload and download with parallel=2 end-to-end and match content', async ({ expect }) => {
+        const fileName = 'parallelBoth.txt';
+        const fileContent = 'End-to-end parallel test with both upload and download using parallel=2.';
+        const fileReadable = await stringToReadableStream(fileContent);
+
+        await fileStorage.uploadFile(fileReadable, fileName, 8, 2);
+
+        const downloadedBuffer = await fileStorage.downloadFile(fileName, 2);
+        expect(downloadedBuffer.toString('utf8')).toBe(fileContent);
+    });
 });
