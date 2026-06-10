@@ -20,7 +20,7 @@ export interface FileStorage {
         fileStream: ReadableStream<Uint8Array> | ReadStream,
         fileName: string,
         chunkSize: number,
-        _parallel?: number
+        parallel?: number
     ): Promise<void>;
 
     /**
@@ -29,7 +29,7 @@ export interface FileStorage {
      * Note: parallel is a "bonus" feature that should control the number of parallel requests made to the
      * storage backend
      */
-    downloadFile(fileName: string, _parallel?: number): Promise<Buffer>;
+    downloadFile(fileName: string, parallel?: number): Promise<Buffer>;
 
     /**
      * List uploaded files is primarily used in unit tests and would be a method for debugging. Therefore, it
@@ -41,23 +41,57 @@ export interface FileStorage {
 @injectable()
 export class AppFileStorage implements FileStorage {
     constructor(@inject(StorageBackendToken) private backend: StorageBackend) {}
+    //Helper methods to generate keys for the storage backend, resolve parallelism, and convert streams to async generators
 
+    /** Returns the backend storage key for a specific chunk of a file.
+     * @param fileName - The file identifier.
+     * @param chunkIndex - Zero-based index of the chunk.
+     */
     private chunkKey(fileName: string, chunkIndex: number): string {
         return `file:${fileName}:chunk:${chunkIndex}`;
     }
 
+    /** Returns the backend storage key that holds the total number of chunks for a file.
+     * @param fileName - The file identifier.
+     */
     private chunkCountKey(fileName: string): string {
         return `file:${fileName}:chunkCount`;
     }
 
+    /** Returns the backend storage key that holds the SHA-1 checksum for a file.
+     * @param fileName - The file identifier.
+     */
     private checksumKey(fileName: string): string {
         return `file:${fileName}:checksum`;
     }
 
+    /** Returns a glob pattern that matches all chunkCount keys, used to enumerate stored files. */
     private chunkCountPattern(): string {
         return 'file:*:chunkCount';
     }
 
+    /** Applies the default of 1 and validates that the parallel value is a positive integer.
+     * @param parallel - Requested concurrency level, or undefined to use the default.
+     */
+    private resolveParallel(parallel?: number): number {
+        const resolved = parallel ?? 1;
+        if (!Number.isInteger(resolved) || resolved <= 0) {
+            throw new Error('parallel must be a positive integer');
+        }
+        return resolved;
+    }
+
+    /** Awaits all promises in the batch concurrently and returns a new empty batch.
+     * @param batch - In-flight backend promises to wait for.
+     */
+    private async flushBatch(batch: Array<Promise<void>>): Promise<Array<Promise<void>>> {
+        await Promise.all(batch);
+        return [];
+    }
+
+    /** Extracts the file name from a chunkCount storage key, or returns null if the key is unrecognised.
+     * @param key - A raw storage key, e.g. `file:foo.txt:chunkCount`.
+     */
     private parseFileNameFromChunkCountKey(key: string): string | null {
         const prefix = 'file:';
         const suffix = ':chunkCount';
@@ -69,6 +103,9 @@ export class AppFileStorage implements FileStorage {
         return key.slice(prefix.length, key.length - suffix.length);
     }
 
+    /** Normalises a web ReadableStream or Node.js ReadStream into a unified async iterable of Uint8Array chunks.
+     * @param fileStream - The stream to iterate over.
+     */
     private async *toAsyncChunks(
         fileStream: ReadableStream<Uint8Array> | ReadStream): AsyncGenerator<Uint8Array> {
         if (fileStream instanceof ReadStream) {
@@ -104,6 +141,15 @@ export class AppFileStorage implements FileStorage {
         }
     }
 
+    /**
+     * Reads a file stream, splits it into fixed-size chunks, and stores each chunk in the backend.
+     * A SHA-1 checksum of the full file is computed and stored alongside the chunk count for later verification.
+     *
+     * @param fileStream - The file content as a web ReadableStream or Node.js ReadStream.
+     * @param fileName - Unique identifier used to key all chunks and metadata in the backend.
+     * @param chunkSize - Size in bytes of each stored chunk. Must be a positive integer.
+     * @param parallel - Number of chunk writes to dispatch concurrently. Defaults to 1 (sequential).
+     */
     public async uploadFile(
         fileStream: ReadableStream<Uint8Array> | ReadStream,
         fileName: string,
@@ -114,10 +160,7 @@ export class AppFileStorage implements FileStorage {
             throw new Error('chunkSize must be a positive integer');
         }
 
-        const resolvedParallel = parallel ?? 1;
-        if (!Number.isInteger(resolvedParallel) || resolvedParallel <= 0) {
-            throw new Error('parallel must be a positive integer');
-        }
+        const resolvedParallel = this.resolveParallel(parallel);
 
         const sha1 = crypto.createHash('sha1');
         let chunkIndex = 0;
@@ -136,13 +179,11 @@ export class AppFileStorage implements FileStorage {
             while (accumulator.length >= chunkSize) {
                 const fullChunk = Buffer.from(accumulator.subarray(0, chunkSize));
                 pendingBatch.push(this.backend.set(this.chunkKey(fileName, chunkIndex), fullChunk));
-
                 chunkIndex += 1;
                 accumulator = Buffer.from(accumulator.subarray(chunkSize));
 
                 if (pendingBatch.length >= resolvedParallel) {
-                    await Promise.all(pendingBatch);
-                    pendingBatch = [];
+                    pendingBatch = await this.flushBatch(pendingBatch);
                 }
             }
         }
@@ -153,13 +194,19 @@ export class AppFileStorage implements FileStorage {
         }
 
         if (pendingBatch.length > 0) {
-            await Promise.all(pendingBatch);
+            await this.flushBatch(pendingBatch);
         }
 
         await this.backend.set(this.chunkCountKey(fileName), `${chunkIndex}`);
         await this.backend.set(this.checksumKey(fileName), sha1.digest('hex'));
     }
-
+    /**
+     * Fetches all chunks for a file from the backend, reassembles them in order, and verifies
+     * the SHA-1 checksum before returning the full file as a Buffer.
+     *
+     * @param fileName - Identifier of the file to retrieve.
+     * @param parallel - Number of chunk reads to dispatch concurrently. Defaults to 1.
+     */
     public async downloadFile(fileName: string, parallel?: number): Promise<Buffer> {
         const chunkCountRaw = await this.backend.get(this.chunkCountKey(fileName));
         if (chunkCountRaw === null) {
@@ -176,27 +223,21 @@ export class AppFileStorage implements FileStorage {
             throw new Error(`File ${fileName} metadata is invalid`);
         }
 
-        const resolvedParallel = parallel ?? 1;
-        if (!Number.isInteger(resolvedParallel) || resolvedParallel <= 0) {
-            throw new Error('parallel must be a positive integer');
-        }
+        const resolvedParallel = this.resolveParallel(parallel);
 
         const chunks: Buffer[] = new Array(chunkCount);
 
         for (let i = 0; i < chunkCount; i += resolvedParallel) {
-            const batchEnd = Math.min(i + resolvedParallel, chunkCount);
-            const batchIndices = Array.from({ length: batchEnd - i }, (_, k) => i + k);
-
+            const batchSize = Math.min(resolvedParallel, chunkCount - i);
             const batchResults = await Promise.all(
-                batchIndices.map((idx) => this.backend.getBuffer(this.chunkKey(fileName, idx)))
+                Array.from({ length: batchSize }, (_, k) => this.backend.getBuffer(this.chunkKey(fileName, i + k)))
             );
 
             for (let b = 0; b < batchResults.length; b += 1) {
-                const chunk = batchResults[b];
-                if (chunk === null) {
+                if (batchResults[b] === null) {
                     throw new Error(`File ${fileName} not found`);
                 }
-                chunks[batchIndices[b]] = chunk;
+                chunks[i + b] = batchResults[b]!;
             }
         }
 
@@ -213,6 +254,9 @@ export class AppFileStorage implements FileStorage {
         return Buffer.concat(chunks);
     }
 
+    /**
+     * Scans the backend for all chunkCount keys and extracts the file names from them.
+     */
     public async listUploadedFiles(): Promise<string[]> {
         const chunkCountKeys = await this.backend.keys(this.chunkCountPattern());
         const fileNames = new Set<string>();
